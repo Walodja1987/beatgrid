@@ -610,16 +610,29 @@ const presetName=(b,p)=>b===2&&Object.hasOwn(retiredKeyPresets,p)?retiredKeyPres
 function soundLabel(ev){return bankData[ev.b].names[ev.i]+' · '+presetName(ev.b,ev.preset)}
 
 const SCHED_AHEAD=.20,SCHED_LATE=.12,SCHED_INTERVAL=20,TRANSPORT_LEAD=.18;
-let resumePromise=null,resumeWait=null,audioReadyAt=0,audioPrimed=false,warmupSource=null;const pendingPresses=new Set();
-// Open the output stream with an inaudible signal before the first audible note.
-function primeAudio(){
- if(audioPrimed)return;
- const guard=Math.max(.24,Math.min(.45,2*((audio.baseLatency||0)+(audio.outputLatency||0))+.07));
- const now=audio.currentTime;audioReadyAt=now+guard;audioPrimed=true;
- // A continuous silent source keeps the Web Audio graph active between pad hits.
- if(!warmupSource){const g=audio.createGain();g.gain.value=0;const silent=audio.createBufferSource();silent.buffer=audio.createBuffer(1,128,audio.sampleRate);silent.loop=true;silent.connect(g);g.connect(audio.destination);silent.start(now);warmupSource=silent}
+let resumePromise=null,resumeWait=null,audioReadyAt=0,audioReadyWall=0,audioPrimed=false,warmupSource=null,warmupGain=null;
+let needsForegroundWarmup=false,backgroundMarked=false,backgroundSuspend=null,lastBlurWall=null;
+const pendingPresses=new Set();
+// A context can still report "running" while the tab's audio output has gone
+// idle. Treat visibility changes as a new audio-output session.
+function invalidateAudioPrime(foregroundRecovery=false){
+ audioPrimed=false;audioReadyAt=0;audioReadyWall=0;
+ if(foregroundRecovery)needsForegroundWarmup=true;
+ if(warmupSource){try{warmupSource.stop()}catch(e){}try{warmupSource.disconnect()}catch(e){}warmupSource=null}
+ if(warmupGain){try{warmupGain.disconnect()}catch(e){}warmupGain=null}
 }
-
+function primeAudio(){
+ if(audioPrimed||!audio||audio.state!=='running'||document.hidden||backgroundMarked||backgroundSuspend)return;
+ const latency=(audio.baseLatency||0)+(audio.outputLatency||0);
+ const guard=needsForegroundWarmup?Math.max(.50,Math.min(.85,2*latency+.25)):Math.max(.24,Math.min(.45,2*latency+.07));
+ const now=audio.currentTime;
+ // Rebuild the warm-up stream even if the old context never reported a suspension.
+ if(!warmupSource){
+  const g=audio.createGain();g.gain.value=0;
+  const silent=audio.createBufferSource();silent.buffer=audio.createBuffer(1,128,audio.sampleRate);silent.loop=true;silent.connect(g);g.connect(audio.destination);silent.start(now);warmupSource=silent;warmupGain=g;
+ }
+ audioReadyAt=now+guard;audioReadyWall=performance.now()+guard*1000;audioPrimed=true;needsForegroundWarmup=false;
+}
 // Safari requires a trusted touch release to activate audio. Keep a shared
 // waiter, but allow each valid gesture to retry resume even while it is pending.
 function configureAudioSession(){
@@ -629,13 +642,13 @@ function finishResume(error=null){
  const wait=resumeWait;
  if(!error&&audio?.state==='running')primeAudio();
  if(!wait)return;
- if(!error&&audio?.state!=='running')return;
+ if(!error&&(audio?.state!=='running'||!audioPrimed))return;
  clearTimeout(wait.timer);resumeWait=null;resumePromise=null;
  if(error)wait.reject(error);else wait.resolve();
 }
 function onAudioStateChange(){
  if(audio?.state==='running')finishResume();
- else {audioPrimed=false;if(audio?.state==='closed')finishResume(new Error('Audio was closed. Reload the page.'))}
+ else {invalidateAudioPrime(true);if(audio?.state==='closed')finishResume(new Error('Audio was closed. Reload the page.'))}
 }
 function makeMasterChain(ctx,level){
  const gain=ctx.createGain();gain.gain.value=level*masterBoost;
@@ -648,6 +661,8 @@ function makeNoiseBuffer(ctx,random=Math.random){
  return buffer;
 }
 function audioInit(force=false,defer=false){
+ // A quick return to the tab may race an explicit idle suspension.
+ if(backgroundSuspend)return backgroundSuspend.then(()=>audioInit(force,defer));
  if(!audio){const C=window.AudioContext||window.webkitAudioContext;if(!C)throw Error('Web Audio is not supported in this browser.');configureAudioSession();audio=new C();const chain=makeMasterChain(audio,volume);master=chain.gain;const comp=chain.comp;outputAnalyser=audio.createAnalyser();outputAnalyser.fftSize=1024;meterSamples=new Float32Array(outputAnalyser.fftSize);comp.connect(outputAnalyser);outputAnalyser.connect(audio.destination);liveGain=audio.createGain();liveGain.gain.value=liveVolume;liveGain.connect(master);noise=makeNoiseBuffer(audio);audio.addEventListener?.('statechange',onAudioStateChange);}
  if(audio.state==='running'){finishResume();return Promise.resolve()}
  if(audio.state==='closed')return Promise.reject(new Error('Audio was closed. Reload the page.'));
@@ -683,12 +698,59 @@ function unlockOnGesture(e){
 }
 for(const event of ['keydown','pointerdown','pointerup','touchend','click'])document.addEventListener(event,unlockOnGesture,true);
 function recoverAudio(){
- if(audio&&audio.state!=='closed'&&!document.hidden&&audio.state!=='running'){
+ if(audio&&audio.state!=='closed'&&!document.hidden&&!backgroundMarked&&(audio.state!=='running'||!audioPrimed)){
+  configureAudioSession();
   try{audioInit(true).catch(()=>{})}catch(e){}
  }
 }
-window.addEventListener('pageshow',recoverAudio);
-window.addEventListener('focus',recoverAudio);
+function handleAudioBackground(){
+ if(backgroundMarked)return;
+ backgroundMarked=true;
+ releaseAll();previewToken++;cancelTrack('preview');cancelTrack('live');
+ invalidateAudioPrime(true);
+ // When the transport is idle, explicitly release the output device. This
+ // forces a real resume on return instead of trusting a stale "running" state.
+ // Do not interrupt an arrangement or loop that is already playing/recording.
+ if(audio?.state==='running'&&!running&&!starting&&!rec&&!arrBusy()&&!backgroundSuspend&&typeof audio.suspend==='function'){
+  const ctx=audio;
+  try{
+   const pending=Promise.resolve(ctx.suspend()).catch(()=>{});
+   backgroundSuspend=pending;
+   pending.then(()=>{
+    if(backgroundSuspend!==pending)return;
+    backgroundSuspend=null;
+    if(!document.hidden&&!backgroundMarked)recoverAudio();
+   });
+  }catch(e){}
+ }
+}
+function handleAudioForeground(){
+ if(document.hidden)return;
+ backgroundMarked=false;lastBlurWall=null;recoverAudio();
+}
+window.addEventListener('pagehide',handleAudioBackground);
+window.addEventListener('pageshow',e=>{
+ if(e.persisted&&!backgroundMarked)invalidateAudioPrime(true);
+ handleAudioForeground();
+});
+window.addEventListener('focus',()=>{
+ if(!document.hidden&&lastBlurWall!==null&&performance.now()-lastBlurWall>1500&&!backgroundMarked&&!running&&!starting&&!rec&&!arrBusy())invalidateAudioPrime(true);
+ handleAudioForeground();
+});
+// Wait for both the real audio clock and foreground warm-up time before
+// starting a transport. Stop/cancel or a newly hidden tab aborts the wait.
+async function preparePlaybackAudio(isCurrent){
+ const deadline=performance.now()+8500;
+ await audioInit(true);
+ while(isCurrent()&&!document.hidden&&!backgroundMarked){
+  if(audio?.state!=='running'||!audioPrimed||backgroundSuspend)await audioInit();
+  if(!isCurrent()||document.hidden||backgroundMarked)return false;
+  if(audio?.state==='running'&&audioPrimed&&!backgroundSuspend&&audio.currentTime+1e-6>=audioReadyAt&&performance.now()>=audioReadyWall)return true;
+  if(performance.now()>=deadline)throw Error('Audio is not ready yet. Press Play again to retry.');
+  await new Promise(resolve=>setTimeout(resolve,25));
+ }
+ return false;
+}
 function tone(t,f,d,amp,type='sine',f2=null,dest=master,trackId=null,sweep='exp',engine=null){
  const ctx=engine?.context||audio,o=ctx.createOscillator(),g=ctx.createGain();o.type=type;o.frequency.setValueAtTime(Math.max(12,f),t);if(f2!==null){if(sweep==='linear')o.frequency.linearRampToValueAtTime(f2,t+d);else o.frequency.exponentialRampToValueAtTime(Math.max(12,f2),t+d)}g.gain.setValueAtTime(.0001,t);g.gain.exponentialRampToValueAtTime(Math.max(.0002,amp),t+.004);g.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(g);g.connect(dest);o.start(t);o.stop(t+d+.02);trackSource(o,trackId,engine);
 }
@@ -1168,7 +1230,7 @@ function syncTransportButton(id,label,shape){
  const el=$(id),caption=$(id+'-label');if(caption)caption.textContent=label;el.title=label;el.setAttribute('aria-label',label);
  const svg=el.querySelector('.transport-icon');if(svg&&svg.dataset.shape!==shape){svg.dataset.shape=shape;svg.innerHTML=shape==='stop'?'<rect x="6" y="6" width="12" height="12" rx="1"/>':shape==='play'?'<path d="M8 5v14l12-7z"/>':'<circle cx="12" cy="12" r="6.5"/>'}
 }
-function sync(){ $('bpm').value=bpm;$('bars').value=bars;$('bars').disabled=running||layers.length>0||!!rec;$('bpm').disabled=running||starting;$('metro').setAttribute('aria-pressed',metro);$('quant').setAttribute('aria-pressed',quant);$('volume').value=Math.round(volume*100);$('pad-volume').value=Math.round(liveVolume*100);$('duration').textContent=bars+' '+(bars===1?'bar':'bars')+' · '+bpm+' BPM · '+loopSeconds().toFixed(1)+'s';$('markers').replaceChildren();for(let i=0;i<bars;i++){let s=document.createElement('span');s.textContent='Bar '+(i+1);$('markers').append(s)}const fullPlaying=running&&soloId===null;syncTransportButton('play',fullPlaying?'Stop':'Play',fullPlaying?'stop':'play');syncTransportButton('layer-play',fullPlaying?'Stop':'Play',fullPlaying?'stop':'play');if(soloId!==null){$('play').title='Play full mix';$('layer-play').title='Play full mix'}syncTransportButton('record',rec?'Cancel recording':'Record layer',rec?'stop':'record');$('record').classList.toggle('active',!!rec);$('clear').disabled=!layers.length&&!rec;syncMuteAndHint();syncCustomSelects(); }
+function sync(){ $('bpm').value=bpm;$('bars').value=bars;$('bars').disabled=running||layers.length>0||!!rec;$('bpm').disabled=running||starting;$('metro').setAttribute('aria-pressed',metro);$('quant').setAttribute('aria-pressed',quant);$('volume').value=Math.round(volume*100);$('pad-volume').value=Math.round(liveVolume*100);$('duration').textContent=bars+' '+(bars===1?'bar':'bars')+' · '+bpm+' BPM · '+loopSeconds().toFixed(1)+'s';$('markers').replaceChildren();for(let i=0;i<bars;i++){let s=document.createElement('span');s.textContent='Bar '+(i+1);$('markers').append(s)}const fullPlaying=(running||starting)&&soloId===null;syncTransportButton('play',fullPlaying?'Stop':'Play',fullPlaying?'stop':'play');syncTransportButton('layer-play',fullPlaying?'Stop':'Play',fullPlaying?'stop':'play');if(soloId!==null){$('play').title='Play full mix';$('layer-play').title='Play full mix'}syncTransportButton('record',rec?'Cancel recording':'Record layer',rec?'stop':'record');$('record').classList.toggle('active',!!rec);$('clear').disabled=!layers.length&&!rec;syncMuteAndHint();syncCustomSelects(); }
 function scan(primeUntil=0){
  if(!running)return;const now=audio.currentTime,until=Math.max(now+SCHED_AHEAD,primeUntil),spb=secondsPerBeat(),len=loopSeconds();
  let recordingStarted=false,completedTake=null;
@@ -1191,7 +1253,20 @@ function scan(primeUntil=0){
  if(completedTake){if(completedTake.events.length){persist();message('Layer added!')}else message('No notes recorded. Try again.');drawTracks(completedTake.events.length>0);sync();status('Loop playing','live')}
  else if(recordingStarted){drawTracks();status('Recording layer…','rec')}
 }
-async function startTransport(countIn=false){if(running)return true;if(starting)return false;starting=true;const token=++transportToken;try{await audioInit()}catch(e){starting=false;message(e.message);return false}if(token!==transportToken)return false;starting=false;running=true;generation++;origin=Math.max(audio.currentTime,audioReadyAt)+TRANSPORT_LEAD+(countIn?4*secondsPerBeat():0);nextScan=audio.currentTime;if(!countIn)scan(origin+SCHED_AHEAD);scanTimer=setInterval(scan,SCHED_INTERVAL);sync();status('Loop playing','live');return true}
+async function startTransport(countIn=false){
+ if(running)return true;if(starting)return false;
+ starting=true;const token=++transportToken;sync();
+ try{
+  const ready=await preparePlaybackAudio(()=>token===transportToken&&starting);
+  if(token!==transportToken)return false;
+  if(!ready){starting=false;sync();return false}
+ }catch(e){if(token===transportToken){starting=false;sync();message(e.message)}return false}
+ starting=false;running=true;generation++;
+ origin=Math.max(audio.currentTime,audioReadyAt)+TRANSPORT_LEAD+(countIn?4*secondsPerBeat():0);
+ nextScan=audio.currentTime;
+ if(!countIn)scan(origin+SCHED_AHEAD);
+ scanTimer=setInterval(scan,SCHED_INTERVAL);sync();status('Loop playing','live');return true
+}
 function stop(){soloId=null;previewToken++;releaseAll();transportToken++;starting=false;recordToken++;running=false;rec=null;generation++;clearInterval(scanTimer);for(const item of scheduled){try{item.s.stop()}catch(e){}}scheduled.clear();padEls.forEach(p=>p.classList.remove('lit'));status('Ready to play');sync();drawTracks()}
 async function toggleSolo(l){
  if(rec||!layers.includes(l))return;
@@ -1781,7 +1856,11 @@ async function startArrangement(){
  if(arrBusy()||!arrSongBars())return;
  if(running||starting||rec)stop();
  arrStartBeat=clamp(arrCursor,0,Math.max(0,arrSongBars()*4-4));arrStarting=true;const token=++arrToken;renderArrangement();
- try{await audioInit()}catch(e){if(token===arrToken){arrStarting=false;renderArrangement();arrFeedback(e.message,true)}return}
+ try{
+  const ready=await preparePlaybackAudio(()=>token===arrToken&&arrStarting&&workspaceMode==='arrange');
+  if(token!==arrToken||workspaceMode!=='arrange')return;
+  if(!ready){arrStarting=false;renderArrangement();return}
+ }catch(e){if(token===arrToken){arrStarting=false;renderArrangement();arrFeedback(e.message,true)}return}
  if(token!==arrToken||workspaceMode!=='arrange')return;
  arrEndBeat=arrSongBars()*4;arrStartBeat=clamp(arrCursor,0,Math.max(0,arrEndBeat-4));arrEvents=compileSongEvents(song,arrStartBeat,true);arrNext=0;initArrTrackGains();
  arrOrigin=Math.max(audio.currentTime,audioReadyAt)+TRANSPORT_LEAD;
@@ -2046,7 +2125,8 @@ document.addEventListener('keydown',e=>{
  if((e.key==='ArrowUp'||e.key==='ArrowDown')&&selectionValid()&&!rec){e.preventDefault();moveSelectedPitch(e.key==='ArrowUp'?1:-1);return}
  if(e.repeat)return;
  if(k==='P'){e.preventDefault();togglePlay()}else if(e.key==='Enter'){e.preventDefault();toggleRecord()}else if(e.key==='Escape'){if(addMode)toggleAddMode(false);else{selectedNote=null;stop()}}else if(e.key==='Delete'||e.key==='Backspace'){if(selectionValid()){e.preventDefault();deleteSelected()}}else if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();switchBank(bank+(e.key==='ArrowRight'?1:-1))}
-});document.addEventListener('keyup',e=>{const token=e.code||keyName(e);pressed.delete(token);releasePad('kb:'+token)});window.addEventListener('blur',releaseAll);document.addEventListener('visibilitychange',()=>{if(document.hidden)releaseAll();else recoverAudio()});
+});document.addEventListener('keyup',e=>{const token=e.code||keyName(e);pressed.delete(token);releasePad('kb:'+token)});window.addEventListener('blur',()=>{lastBlurWall=performance.now();releaseAll()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)handleAudioBackground();else handleAudioForeground()});
 renderBanks();['bars','preset','edit-snap','note-layout'].forEach(createCustomSelect);syncPitchControls();sync();drawTracks();try{const stored=localStorage.getItem(storageKey);if(stored)load(JSON.parse(stored));persist()}catch(e){$('save-status').textContent='Local save unavailable — export your project'}restoreSong();animate();
 </script>
 </body></html>
